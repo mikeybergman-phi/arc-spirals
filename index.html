@@ -1,0 +1,278 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Golden / Silver / Plastic Arc Spiral — φ/δ/ρ scaling + Rotations</title>
+  <style>
+    html, body { height: 100%; margin: 0; overflow: hidden; }
+    body { background:#ffffff; color:#111; font-family: system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial; }
+    #wrap { position: fixed; inset: 0; display: grid; grid-template-rows: auto 1fr; }
+    header { padding: 8px 12px; border-bottom: 1px solid #e6e6e6; background: #fafafa;
+             display:flex; gap:16px; align-items:center; flex-wrap:wrap; z-index: 10; }
+    header label { display:flex; align-items:center; gap:8px; font-size:14px; }
+    #depthVal,#arcVal,#thickVal,#rotVal{ width:3ch; text-align:right; display:inline-block; }
+    canvas { width: 100%; height: 100%; display: block; cursor: grab; }
+    .muted { color:#666; }
+  </style>
+</head>
+<body>
+  <div id="wrap">
+    <header>
+      <strong>Arc spiral</strong>
+      <label>base:
+        <select id="baseRatio">
+          <option value="golden" selected>golden (φ)</option>
+          <option value="silver">silver (δ)</option>
+          <option value="plastic">plastic (ρ)</option>
+        </select>
+      </label>
+      <label>inverse mode:
+        <select id="inverseMode"></select>
+      </label>
+      <label><input id="helpers" type="checkbox"> show red helpers</label>
+      <label><input id="endpts" type="checkbox" checked> show next endpoints</label>
+      <label>iterations: <span id="depthVal">2</span>
+        <input id="depth" type="range" min="0" max="12" step="1" value="2" />
+      </label>
+      <label>arc °: <span id="arcVal">90</span>
+        <input id="arcDeg" type="range" min="0" max="270" step="1" value="90" />
+      </label>
+      <label>thickness: <span id="thickVal">3</span>
+        <input id="thickness" type="range" min="1" max="20" step="1" value="3" />
+      </label>
+      <label>rotations: <span id="rotVal">1</span>
+        <input id="rotN" type="range" min="1" max="12" step="1" value="1" />
+      </label>
+      <span class="muted">main spiral invariant; counter scales by BASE^k</span>
+    </header>
+    <canvas id="c"></canvas>
+  </div>
+
+  <script>
+  (function(){
+    // Ratios
+    const RATIOS = {
+      golden:  (1 + Math.sqrt(5)) / 2,     // φ ≈ 1.618...
+      silver:  1 + Math.SQRT2,              // δ ≈ 2.414...
+      plastic: 1.3247179572447458           // ρ (real root of x^3 = x + 1)
+    };
+    const SYMBOL = { golden: 'φ', silver: 'δ', plastic: 'ρ' };
+    const COL = { ink: '#111', red: '#e33', dot: '#1f64ff' };
+
+    // DOM
+    const canvas = document.getElementById('c');
+    const ctx = canvas.getContext('2d');
+    const baseSel    = document.getElementById('baseRatio');
+    const inverseSel = document.getElementById('inverseMode');
+    const helpersChk = document.getElementById('helpers');
+    const endptsChk  = document.getElementById('endpts');
+    const depthInput = document.getElementById('depth');
+    const depthVal   = document.getElementById('depthVal');
+    const arcInput   = document.getElementById('arcDeg');
+    const arcVal     = document.getElementById('arcVal');
+    const thickInput = document.getElementById('thickness');
+    const thickVal   = document.getElementById('thickVal');
+    const rotInput   = document.getElementById('rotN');
+    const rotVal     = document.getElementById('rotVal');
+
+    // View transform (screen = world*zoom + [tx,ty])
+    let zoom = 1, tx = 0, ty = 0;
+    let dragging = false, sx=0, sy=0, stx=0, sty=0;
+
+    function resize(){
+      canvas.width = innerWidth; canvas.height = innerHeight;
+      tx = canvas.width/2; ty = canvas.height/2; // center world origin
+      draw();
+    }
+
+    // Build inverse mode menu for the chosen base
+    function rebuildInverseMenu(){
+      const base = baseSel.value;
+      const s = SYMBOL[base];
+      inverseSel.innerHTML = '';
+      const opts = [
+        { v:'0', label:'same as parent' },
+        { v:'1', label:`${s}\u207B\u00B9` }, // ^-1
+        { v:'2', label:`${s}\u207B\u00B2` }, // ^-2
+        { v:'3', label:`${s}\u207B\u00B3` }  // ^-3
+      ];
+      for (const {v,label} of opts){
+        const o = document.createElement('option');
+        o.value = v; o.textContent = label;
+        inverseSel.appendChild(o);
+      }
+      inverseSel.value = '0'; // default
+    }
+
+    // ---------- geometry helpers ----------
+    function arcSegment(C, r, startAngle, clockwise, sweepDeg, color, width){
+      const sweep = (sweepDeg * Math.PI/180) * (clockwise ? 1 : -1);
+      const end = startAngle + sweep;
+      ctx.beginPath();
+      ctx.arc(C.x, C.y, r, startAngle, end, !clockwise);
+      ctx.lineWidth = width; ctx.strokeStyle = color; ctx.stroke();
+      return {
+        endAngle: end,
+        endPoint: { x: C.x + r*Math.cos(end), y: C.y + r*Math.sin(end) }
+      };
+    }
+
+    function reflectAcrossLine(C, P, angle){
+      const ux = Math.cos(angle), uy = Math.sin(angle);
+      const vx = C.x - P.x, vy = C.y - P.y;
+      const dot = vx*ux + vy*uy;
+      const px = dot*ux, py = dot*uy;
+      return { x: P.x + (2*px - vx), y: P.y + (2*py - vy) };
+    }
+
+    const leftNormal = (theta) => ({ x: -Math.sin(theta), y: Math.cos(theta) });
+    function dotPoint(p, r=3){ ctx.beginPath(); ctx.arc(p.x, p.y, r, 0, 2*Math.PI); ctx.fillStyle = COL.dot; ctx.fill(); }
+
+    // ---------- spiral growth (BASE-selected) ----------
+    function stepAt(P, theta, R, depth, BASE){
+      const kids = [];
+      const sweepDeg = +arcInput.value;
+      const thick = +thickInput.value;
+      const k = +(inverseSel.value || '0'); // 0..3
+
+      // Draw base (main) arc once at depth 0 — radius R, start at -90°+theta
+      if (depth === 0){
+        arcSegment({ x:P.x, y:P.y + R }, R, -Math.PI/2 + theta, true, sweepDeg, COL.ink, thick);
+      }
+
+      const n = leftNormal(theta);
+      const rT = R / BASE;                // main spiral step (invariant for chosen BASE)
+      const rN = rT / Math.pow(BASE, k);  // counter spiral step (scaled only here)
+
+      // ---- Tangent child ----
+      const ChT = { x:P.x - rT*n.x, y:P.y - rT*n.y };
+      const sHT = Math.atan2(P.y - ChT.y, P.x - ChT.x);
+      if (helpersChk.checked) arcSegment(ChT, rT, sHT, true, sweepDeg, COL.red, thick);
+      const CaT = reflectAcrossLine(ChT, P, theta);
+      const sAT = Math.atan2(P.y - CaT.y, P.x - CaT.x);
+      const aT  = arcSegment(CaT, rT, sAT, false, sweepDeg, COL.ink, thick);
+      const thetaT = aT.endAngle + Math.PI/2;
+      kids.push({ P: aT.endPoint, theta: thetaT, R: rT });
+
+      // ---- Counter child ----
+      const ChN = { x:P.x - rN*n.x, y:P.y - rN*n.y };
+      const sHN = Math.atan2(P.y - ChN.y, P.x - ChN.x);
+      if (helpersChk.checked) arcSegment(ChN, rN, sHN, true, sweepDeg, COL.red, thick);
+      const CaN = reflectAcrossLine(ChN, P, theta + Math.PI/2);
+      const sAN = Math.atan2(P.y - CaN.y, P.x - CaN.x);
+      const aN  = arcSegment(CaN, rN, sAN, false, sweepDeg, COL.ink, thick);
+      const thetaN = aN.endAngle + Math.PI/2;
+      kids.push({ P: aN.endPoint, theta: thetaN, R: rN });
+
+      return kids;
+    }
+
+    function grow(P, theta, R, depth, maxDepth, BASE){
+      const kids = stepAt(P, theta, R, depth, BASE);
+      if (depth + 1 >= maxDepth){
+        if (endptsChk.checked){ for (const k of kids) dotPoint(k.P); }
+        return;
+      }
+      for (const k of kids) grow(k.P, k.theta, k.R, depth+1, maxDepth, BASE);
+    }
+
+    // Endpoint of the initial base arc (pivot for rotations)
+    function baseEndpoint(P0, R){
+      const sweepRad = (+arcInput.value) * Math.PI/180;
+      const C = { x: P0.x, y: P0.y + R };
+      return {
+        x: C.x + R*Math.cos(-Math.PI/2 + sweepRad),
+        y: C.y + R*Math.sin(-Math.PI/2 + sweepRad)
+      };
+    }
+
+    function drawOne(P0, R, BASE){
+      const D  = +depthInput.value;
+      if (D === 0){
+        arcSegment({ x:P0.x, y:P0.y + R }, R, -Math.PI/2, true, +arcInput.value, COL.ink, +thickInput.value);
+        dotPoint(P0);
+      } else {
+        grow(P0, 0, R, 0, D, BASE);
+        dotPoint(P0);
+      }
+    }
+
+    function draw(){
+      const W = canvas.width, H = canvas.height;
+      ctx.setTransform(1,0,0,1,0,0);
+      ctx.clearRect(0,0,W,H);
+      ctx.setTransform(zoom,0,0,zoom,tx,ty); // view
+
+      const P0 = { x: 0, y: 0 };         // world origin at center
+      const R  = Math.min(W, H) * 0.25;  // base radius
+      const N  = +rotInput.value;
+      const BASE = RATIOS[baseSel.value];
+
+      depthVal.textContent = String(+depthInput.value);
+      arcVal.textContent   = String(+arcInput.value);
+      thickVal.textContent = String(+thickInput.value);
+      rotVal.textContent   = String(N);
+
+      // rotation pivot = other end of the initial base arc
+      const A = baseEndpoint(P0, R);
+
+      for (let i = 0; i < N; i++){
+        const ang = (2*Math.PI * i) / Math.max(1, N);
+        ctx.save();
+        ctx.translate(A.x, A.y);
+        ctx.rotate(ang);
+        ctx.translate(-A.x, -A.y);
+        drawOne(P0, R, BASE);
+        ctx.restore();
+      }
+    }
+
+    // --- UI wiring ---
+    addEventListener('resize', resize);
+    [helpersChk, endptsChk, depthInput, arcInput, thickInput, rotInput].forEach(el=>{
+      el.addEventListener('input', draw);
+      el.addEventListener('change', draw);
+    });
+    baseSel.addEventListener('change', () => { rebuildInverseMenu(); draw(); });
+    inverseSel.addEventListener('change', draw);
+
+    // --- Zoom to cursor ---
+    canvas.addEventListener('wheel', e => {
+      e.preventDefault();
+      const rect = canvas.getBoundingClientRect();
+      const mx = e.clientX - rect.left, my = e.clientY - rect.top;
+      const wx = (mx - tx) / zoom, wy = (my - ty) / zoom;
+      const factor = (e.deltaY < 0) ? 1.1 : 1/1.1;
+      const newZoom = Math.min(10, Math.max(0.1, zoom * factor));
+      tx = mx - wx * newZoom;
+      ty = my - wy * newZoom;
+      zoom = newZoom;
+      draw();
+    });
+
+    // --- Drag to pan ---
+    canvas.addEventListener('mousedown', e => {
+      const rect = canvas.getBoundingClientRect();
+      dragging = true; canvas.style.cursor='grabbing';
+      sx = e.clientX - rect.left; sy = e.clientY - rect.top; stx = tx; sty = ty;
+    });
+    canvas.addEventListener('mousemove', e => {
+      if (!dragging) return;
+      const rect = canvas.getBoundingClientRect();
+      const mx = e.clientX - rect.left, my = e.clientY - rect.top;
+      tx = stx + (mx - sx); ty = sty + (my - sy);
+      draw();
+    });
+    function endDrag(){ dragging=false; canvas.style.cursor='grab'; }
+    canvas.addEventListener('mouseup', endDrag);
+    canvas.addEventListener('mouseleave', endDrag);
+
+    // boot
+    rebuildInverseMenu();
+    resize();
+  })();
+  </script>
+</body>
+</html>
+
